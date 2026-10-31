@@ -32,9 +32,9 @@ def run_cli(argv):
     return e.value.code
 
 
-def setup_auth(info, store=None):
-    assert run_cli(["auth", "set", info.host, "-u", info.username, "-p", str(info.port),
-                    "--password", info.password]) == 0
+def setup_auth(info):
+    storage.save_host_config(info.host, info.username, info.port)
+    storage.set_credential(info.host, info.username, info.password)
 
 
 def test_run_normal(mock_ssh_server, capsys):
@@ -43,6 +43,15 @@ def test_run_normal(mock_ssh_server, capsys):
     capsys.readouterr()
     assert run_cli(["run", info.host, "--", "echo", "hello"]) == 0
     assert capsys.readouterr().out == "hello\n"
+
+
+def test_run_shlex_quotes_preserved(mock_ssh_server, capsys):
+    """shlex.join によりスペースを含む引数のクォートが安全に保持されること"""
+    info = mock_ssh_server
+    setup_auth(info)
+    capsys.readouterr()
+    assert run_cli(["run", info.host, "--", "echo", "hello world", "foo bar"]) == 0
+    assert capsys.readouterr().out == "hello world foo bar\n"
 
 
 def test_run_exit_code_and_stderr(mock_ssh_server, capsys):
@@ -91,9 +100,9 @@ def test_run_no_command(capsys):
     assert run_cli(["run", "h", "-u", "u"]) == 2
 
 
-def test_auth_set_list_delete(env, capsys):
-    assert run_cli(["auth", "set", "example.com", "-u", "bob", "-p", "2222",
-                    "--password", "s3cret-value"]) == 0
+def test_auth_set_list_delete(env, capsys, monkeypatch):
+    monkeypatch.setattr(cli.getpass, "getpass", lambda p: "s3cret-value")
+    assert run_cli(["auth", "set", "example.com", "-u", "bob", "-p", "2222"]) == 0
     assert env[("safe-ssh", "bob@example.com")] == "s3cret-value"
     assert storage.get_host_config("example.com")["port"] == 2222
     capsys.readouterr()

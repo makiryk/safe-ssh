@@ -11,12 +11,12 @@
 指定ホストの接続メタデータおよび認証情報をOSセキュアストレージ（Windows Credential Manager / Keychain / SecretService）に保存します。
 
 ```bash
-safe-ssh auth set <host> [-u USER] [-p PORT] [-k KEY_PATH] [--password PASSWORD]
+safe-ssh auth set <host> [-u USER] [-p PORT] [-k KEY_PATH]
 ```
 - `-u, --user`: リモートユーザー名（省略時は既存設定値を維持）
 - `-p, --port`: SSHポート番号（既定値: 22）
 - `-k, --key`: 秘密鍵ファイルのパス（秘密鍵認証を利用する場合）
-- `--password`: パスワードまたは秘密鍵パスフレーズ（省略時は対話型プロンプトで安全に入力）
+- ※パスワードまたは秘密鍵パスフレーズは対話型プロンプト（`getpass`）で安全に入力します（引数経由の漏洩を防止）。
 
 #### `safe-ssh auth delete <host>`
 指定ホストの資格情報および設定を削除します。

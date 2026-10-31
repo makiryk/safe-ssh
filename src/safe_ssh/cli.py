@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import shlex
 import sys
 
 from . import storage
@@ -36,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     asub = auth.add_subparsers(dest="auth_command", required=True)
     aset = asub.add_parser("set")
     _add_conn_args(aset)
-    aset.add_argument("--password")
+    # セキュリティ方針: コマンドライン引数でのパスワード受け入れはプロセス一覧やログ漏洩（CWE-214）を防ぐため排除
     adel = asub.add_parser("delete")
     adel.add_argument("host")
     adel.add_argument("-u", "--user")
@@ -52,13 +53,15 @@ def _cmd_run(args) -> int:
     if not cmd:
         parser_error = "実行するコマンドが指定されていません"
         return _run_error(args, parser_error, 2)
-    command = " ".join(cmd)
+    # 複数引数は shlex.join で安全にクォートを保持
+    command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
     try:
         with _make_client(args) as client:
             res = client.exec_command(command, timeout=args.timeout)
     except TimeoutError as e:
         return _run_error(args, str(e), 124)
-    except (RuntimeError, ValueError, OSError) as e:
+    except Exception as e:
+        # keyring/paramiko 等のすべての例外を確実に捕捉し、--json の契約を保護
         return _run_error(args, str(e), 255)
     if args.as_json:
         print(json.dumps({"exit_code": res.exit_code, "stdout": res.stdout,
@@ -87,9 +90,10 @@ def _cmd_auth(args) -> int:
         if not user:
             print("ユーザー名 (-u) が必要です", file=sys.stderr)
             return 2
-        secret = args.password
-        if secret is None:
-            secret = getpass.getpass("Enter password or passphrase: ")
+        secret = getpass.getpass("Enter password or passphrase: ")
+        if not secret:
+            print("パスワードまたはパスフレーズが空です", file=sys.stderr)
+            return 2
         storage.save_host_config(args.host, user, args.port or 22, args.key)
         storage.set_credential(args.host, user, secret)
         print(f"保存しました: {user}@{args.host}")
@@ -101,7 +105,9 @@ def _cmd_auth(args) -> int:
         if not user:
             print("ユーザー名 (-u) が必要です", file=sys.stderr)
             return 2
-        ok = storage.delete_credential(args.host, user)
+        ok_cred = storage.delete_credential(args.host, user)
+        ok_cfg = storage.delete_host_config(args.host)
+        ok = ok_cred or ok_cfg
         print("削除しました" if ok else "資格情報が見つかりません")
         return 0 if ok else 1
     # list
@@ -115,7 +121,7 @@ def _cmd_check(args) -> int:
     try:
         with _make_client(args):
             pass
-    except (RuntimeError, ValueError, OSError) as e:
+    except Exception as e:
         print(f"接続失敗: {e}", file=sys.stderr)
         return 1
     print("接続成功")
@@ -123,6 +129,12 @@ def _cmd_check(args) -> int:
 
 
 def main(argv=None) -> int:
+    # Windows cp932 環境等での UnicodeEncodeError を防止
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     argv = list(sys.argv[1:] if argv is None else argv)
     remote_cmd: list[str] = []
     # argparse の REMAINDER はオプションまで飲み込むため、"--" で手動分割する

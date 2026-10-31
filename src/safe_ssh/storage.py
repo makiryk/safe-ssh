@@ -63,6 +63,15 @@ def get_host_config(host: str) -> dict | None:
     return dict(cfg) if cfg else None
 
 
+def delete_host_config(host: str) -> bool:
+    data = _load()
+    if host in data.get("hosts", {}):
+        del data["hosts"][host]
+        _save(data)
+        return True
+    return False
+
+
 def list_hosts() -> list[dict]:
     return [dict(v) for v in _load()["hosts"].values()]
 
