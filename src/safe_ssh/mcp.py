@@ -26,6 +26,8 @@ TOOLS = [
                 "host": {"type": "string", "description": "登録済みホスト名"},
                 "command": {"type": "string", "description": "実行するコマンド"},
                 "timeout": {"type": "integer", "default": 30, "description": "タイムアウト秒"},
+                "shell_mode": {"type": "boolean", "default": False,
+                               "description": "対話 shell (PTY) モードで実行する（exec 非対応のネットワーク機器向け）"},
                 "danger_force": {"type": "boolean", "default": False,
                                  "description": "危険コマンドの安全チェックをバイパスする"},
             },
@@ -71,7 +73,11 @@ def _tool_run_command(args: dict) -> dict:
                        "(実行するには danger_force=true を指定してください)", True)
     try:
         with _make_client(host) as client:
-            res = client.exec_command(command, timeout=timeout)
+            if args.get("shell_mode") is True or client.shell_mode:
+                res = client.exec_shell(command, timeout=timeout,
+                                        prompt_pattern=client.prompt_pattern)
+            else:
+                res = client.exec_command(command, timeout=timeout)
     except Exception as e:
         return _result(f"実行失敗: {e}", True)
     text = f"exit_code: {res.exit_code}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"

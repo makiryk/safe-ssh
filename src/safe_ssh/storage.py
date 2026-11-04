@@ -52,9 +52,16 @@ def _key(host: str, username: str) -> str:
     return f"{username}@{host}"
 
 
-def save_host_config(host: str, user: str, port: int = 22, key_path: str | None = None) -> None:
+def save_host_config(host: str, user: str, port: int = 22, key_path: str | None = None,
+                     shell_mode: bool = False, prompt_pattern: str | None = None) -> None:
     data = _load()
-    data["hosts"][host] = {"host": host, "user": user, "port": port, "key_path": key_path}
+    entry = {"host": host, "user": user, "port": port, "key_path": key_path}
+    # 後方互換のため、既定値のときは追加キーを保存しない
+    if shell_mode:
+        entry["shell_mode"] = True
+    if prompt_pattern:
+        entry["prompt_pattern"] = prompt_pattern
+    data["hosts"][host] = entry
     _save(data)
 
 

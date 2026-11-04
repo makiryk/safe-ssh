@@ -33,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_conn_args(run)
     run.add_argument("-t", "--timeout", type=int, default=30)
     run.add_argument("--json", action="store_true", dest="as_json")
+    run.add_argument("--shell", action="store_true",
+                     help="対話 shell (PTY) モードで実行（exec 非対応機器向け）")
     run.add_argument("--danger-force", action="store_true",
                      help="危険コマンドの安全チェックをバイパスして強制実行")
 
@@ -40,6 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
     asub = auth.add_subparsers(dest="auth_command", required=True)
     aset = asub.add_parser("set")
     _add_conn_args(aset)
+    aset.add_argument("--shell", action="store_true",
+                      help="このホストを対話 shell モードで実行する設定にする")
+    aset.add_argument("--prompt-pattern", dest="prompt_pattern",
+                      help="プロンプト検出用の正規表現")
     # セキュリティ方針: コマンドライン引数でのパスワード受け入れはプロセス一覧やログ漏洩（CWE-214）を防ぐため排除
     adel = asub.add_parser("delete")
     adel.add_argument("host")
@@ -67,7 +73,11 @@ def _cmd_run(args) -> int:
         return _run_error(args, msg, 2)
     try:
         with _make_client(args) as client:
-            res = client.exec_command(command, timeout=args.timeout)
+            if args.shell or client.shell_mode:
+                res = client.exec_shell(command, timeout=args.timeout,
+                                        prompt_pattern=client.prompt_pattern)
+            else:
+                res = client.exec_command(command, timeout=args.timeout)
     except TimeoutError as e:
         return _run_error(args, str(e), 124)
     except Exception as e:
@@ -104,7 +114,8 @@ def _cmd_auth(args) -> int:
         if not secret:
             print("パスワードまたはパスフレーズが空です", file=sys.stderr)
             return 2
-        storage.save_host_config(args.host, user, args.port or 22, args.key)
+        storage.save_host_config(args.host, user, args.port or 22, args.key,
+                                 shell_mode=args.shell, prompt_pattern=args.prompt_pattern)
         storage.set_credential(args.host, user, secret)
         print(f"保存しました: {user}@{args.host}")
         return 0
@@ -123,7 +134,8 @@ def _cmd_auth(args) -> int:
     # list
     for h in storage.list_hosts():
         print(f"{h.get('user')}@{h.get('host')}:{h.get('port', 22)}"
-              + (f" key={h['key_path']}" if h.get("key_path") else ""))
+              + (f" key={h['key_path']}" if h.get("key_path") else "")
+              + (" shell" if h.get("shell_mode") else ""))
     return 0
 
 
