@@ -1,16 +1,18 @@
 # safe-ssh アーキテクチャ設計書
 
 ## 1. 概要
-`safe-ssh` は、AIコーディングアシスタント（Claude Code、Antigravity、Codex等）がリモートサーバーでコマンドを実行する際、認証情報（SSHパスワード、秘密鍵パスフレーズ、秘密鍵本体）をAIのプロンプト・環境変数・引数・ログから完全に隔離して安全に実行するためのセキュリティCLIツールである。
+`safe-ssh` は、AIコーディングアシスタント（Claude Code、Antigravity、Codex等）がリモートサーバーでコマンドを実行する際、認証情報（SSHパスワード、秘密鍵パスフレーズ、秘密鍵本体）をAIのプロンプト・環境変数・引数・ログから完全に隔離し、かつ破壊的コマンドの暴走を防止して安全に実行するためのセキュリティCLIツールおよび Model Context Protocol (MCP) サーバーである。
 
 ## 2. 脅威モデルと設計原則
 ### 2.1 想定される脅威
 1. **コンテキスト混入 / ログ漏洩**: AIがシェルコマンド経由でパスワードを引数や環境変数に指定すると、会話ログやプロンプト履歴に資格情報が記録される（CWE-214）。
 2. **プロンプトインジェクション**: リモート上の悪意ある出力や外部入力により、AIが `env` や `history` を実行して環境変数や引数から資格情報を抽出する。
-3. **対話型プロンプトによるハング / 不正入力**: リモートコマンド（`sudo` 等）がパスワードを要求した際、非対話型AIプロセスが入出力待ちでハングするか、AIにパスワード入力を促してしまう。
+3. **過度な権限行使（Excessive Agency）/ システム破壊**: AIの誤認やインジェクション攻撃によって、`rm -rf /` やディスク初期化などの破壊的コマンドが実行される。
+4. **対話型プロンプトによるハング / 不正入力**: リモートコマンド（`sudo` 等）がパスワードを要求した際、非対話型AIプロセスが入出力待ちでハングするか、AIにパスワード入力を促してしまう。
 
 ### 2.2 防御原則
 - **Zero-Exposure to AI**: AIにはホスト名と実行したいコマンドのみを指定させ、パスワード・鍵パスフレーズはOSセキュアストレージから内部メモリへのみ展開する。
+- **Pre-execution Policy Guard**: コマンド実行前に構文解析を行い、破壊的パターンを検出した場合はリモート接続前に即時遮断する。
 - **Non-Interactive by Default**: リモート実行は常に非対話モードで実行し、標準入力からのパスワード要求や対話プロンプトを即時遮断する。
 - **Masking & Sanitization**: 標準出力・標準エラー出力・例外メッセージにおいて、万一資格情報に類似するパターンが含まれた場合はマスキングを行う。
 
@@ -19,30 +21,34 @@
 
 ```
 +-------------------------------------------------------------+
-| AI Agent / User Terminal                                    |
-| (Claude Code, agy, bash/pwsh)                               |
+| AI Agent (Claude Code, agy, Cursor, etc.)                   |
++-------------------------------------------------------------+
+         |                                          |
+         | CLI (`safe-ssh run <host> -- <cmd>`)      | JSON-RPC (stdio)
+         v                                          v
++-----------------------------+   +---------------------------+
+| CLI Layer (safe_ssh.cli)    |   | MCP Server (safe_ssh.mcp) |
++-----------------------------+   +---------------------------+
+               \                         /
+                v                       v
++-------------------------------------------------------------+
+| Policy Guard Layer (safe_ssh.policy)                        |
+| - 複合コマンド分解・ラッパー除去                            |
+| - 破壊的コマンド検出 (rm -rf /, mkfs, reboot, fork bomb等)  |
 +-------------------------------------------------------------+
                |
-               | `safe-ssh run <host> -- <command>` (引数にパスワードなし)
                v
 +-------------------------------------------------------------+
-| safe-ssh CLI (Client Layer)                                 |
-| - 引数パーサー (CLI / JSON)                                 |
-| - セーフティガード (危険コマンド事前検証)                   |
-+-------------------------------------------------------------+
-               |
-               v
-+-------------------------------------------------------------+
-| Auth & Credential Manager (Security Layer)                  |
+| Auth & Credential Manager (Security Layer: safe_ssh.storage)|
 | - OS セキュアストレージ (keyring: Windows Credential Mgr等) |
 | - メモリ内での一時的な認証情報ロード (使用後即破棄)         |
 +-------------------------------------------------------------+
                |
                v
 +-------------------------------------------------------------+
-| SSH Engine (Transport Layer: Paramiko)                      |
+| SSH Engine (Transport Layer: Paramiko / SafeSSHClient)      |
 | - Non-Interactive SSH Session (`BatchMode=yes` 相当)        |
-| - 標準入出力・エラー出力の安全なストリーミング              |
+| - 出力自動サニタイズ (safe_ssh.masking)                     |
 +-------------------------------------------------------------+
                |
                | 暗号化SSH通信 (Port 22)
@@ -56,29 +62,34 @@
 ### 4.1 資格情報管理 (`safe_ssh.storage`)
 - **ストレージバックエンド**: Python `keyring` を利用し、Windows環境では Windows Credential Manager、macOSでは Keychain、Linuxでは SecretService を自動選択。
 - **サービス名**: `safe-ssh`
-- **保存データ**: 対象ホスト（またはホスト別設定）に対する認証情報（パスワードまたは秘密鍵パスフレーズ）。
+- **保存データ**: 対象ホストに対する認証情報（パスワードまたは秘密鍵パスフレーズ）。
 - **ユーザーインターフェース**:
-  - `safe-ssh auth set <host>`: 人間ユーザーが対話プロンプト（`getpass` による非表示入力）で登録。AIには実行させない。
-  - `safe-ssh auth delete <host>`: 資格情報の削除。
-  - `safe-ssh auth list`: 登録済みホスト一覧の表示（パスワード自体は一切出力しない）。
+  - `safe-ssh auth set <host>`: 人間ユーザーが対話プロンプト（`getpass` による非表示入力）で登録。
+  - `safe-ssh auth delete <host>`: 資格情報および設定JSONの削除。
+  - `safe-ssh auth list`: 登録済みホスト一覧の表示（パスワード本体は一切出力しない）。
 
-### 4.2 コマンド実行エンジン (`safe_ssh.client`)
+### 4.2 コマンド検査エンジン (`safe_ssh.policy`)
+- **検査関数**: `check_command_safety(command: str) -> tuple[bool, str | None]`
+- **処理フロー**:
+  1. Fork bomb パターンの全体スキャン。
+  2. クォートを保護しつつ `;`, `|`, `&&`, `||`, `\n` で複合コマンドを分割。
+  3. 各サブコマンドから `sudo`, `env`, `nohup` などのプレフィックスを除去。
+  4. `rm` の再帰＋危険パス（`/`, `/*`, `~`, `$HOME`, `..` 等）、`--no-preserve-root`、`mkfs`, `fdisk`, `dd of=/dev/...`, 電源切断コマンド等を検知。
+  5. `bash -c "..."` などの入れ子シェル呼び出しを深さ3まで再帰解析。
+
+### 4.3 コマンド実行エンジン (`safe_ssh.client`)
 - **SSHクライアント**: `paramiko.SSHClient`
 - **接続プロファイル**:
   - 秘密鍵認証（`~/.ssh/id_*` または指定パス、パスフレーズはOSストレージから解決）
   - パスワード認証（OSストレージから解決）
-  - システムの `ssh-agent` / Pageant との透過的連携
 - **実行ポリシー**:
-  - `get_pty=False`（非対話モード）
-  - stdinは直ちにクローズし、リモート対話プロンプトが発生した場合は即座にエラー検出。
-  - 実行結果は構造化データ（終了コード、stdout、stderr）として取得。
+  - `get_pty=False`（非対話モード）、stdin即時クローズ。
+  - 出力マスキング（`mask_secrets`）により秘密鍵ブロックや登録シークレットを自動置換。
 
-### 4.3 CLI インターフェース (`safe_ssh.cli`)
-- コマンド体系:
-  - `safe-ssh run <host> [--user <user>] [--port <port>] [--json] -- <command...>`
-  - `safe-ssh auth <set|delete|list> ...`
-  - `safe-ssh check <host>`: リモート接続確認のみを行い、認証可否をテスト。
-
-## 5. エラーハンドリングとサニタイズ
-- エラー発生時、スタックトレースや内部エラー文字列に含まれる可能性のある機密情報をサニタイズして返却する。
-- `--json` 指定時は `{ "exit_code": int, "stdout": str, "stderr": str, "error": str | null }` のJSON形式で出力し、AIエージェントのパースを容易にする。
+### 4.4 Model Context Protocol サーバー (`safe_ssh.mcp`)
+- **プロトコル**: JSON-RPC 2.0 (stdio)
+- **公開ツール**:
+  - `run_command(host, command, timeout=30, danger_force=false)`
+  - `check_connection(host)`
+  - `list_hosts()`
+- AIエージェントはツール呼び出しのみを行い、認証情報の存在を意識することなく安全にリモート操作を行う。
