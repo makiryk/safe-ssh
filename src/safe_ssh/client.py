@@ -98,8 +98,10 @@ class SafeSSHClient:
                 "auth_timeout": 15,
             }
             if self.key_path:
-                kwargs.update(pkey=load_private_key(self.key_path, secret),
-                              look_for_keys=False, allow_agent=False)
+                pkey = load_private_key(self.key_path, secret)
+                kwargs.update(pkey=pkey, look_for_keys=False, allow_agent=False)
+                if pkey.get_name() == "ssh-rsa":
+                    kwargs["disabled_algorithms"] = {"pubkeys": ["ssh-rsa"]}
             elif secret is not None:
                 kwargs.update(password=secret, look_for_keys=False, allow_agent=False)
             client.connect(**kwargs)
