@@ -48,6 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="接続テスト")
     _add_conn_args(check)
+
+    sub.add_parser("mcp", help="MCP (Model Context Protocol) stdio サーバーを起動")
     return parser
 
 
@@ -152,6 +154,10 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "run":
         args.cmd = remote_cmd
+    if args.command == "mcp":
+        from . import mcp
+        mcp.run_mcp_server()
+        sys.exit(0)
     handler = {"run": _cmd_run, "auth": _cmd_auth, "check": _cmd_check}[args.command]
     code = handler(args)
     sys.exit(code)
