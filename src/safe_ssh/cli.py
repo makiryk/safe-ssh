@@ -10,6 +10,7 @@ import sys
 
 from . import storage
 from .client import SafeSSHClient
+from .policy import check_command_safety
 
 
 def _make_client(args) -> SafeSSHClient:
@@ -32,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_conn_args(run)
     run.add_argument("-t", "--timeout", type=int, default=30)
     run.add_argument("--json", action="store_true", dest="as_json")
+    run.add_argument("--danger-force", action="store_true",
+                     help="危険コマンドの安全チェックをバイパスして強制実行")
 
     auth = sub.add_parser("auth", help="資格情報の管理")
     asub = auth.add_subparsers(dest="auth_command", required=True)
@@ -55,6 +58,11 @@ def _cmd_run(args) -> int:
         return _run_error(args, parser_error, 2)
     # 複数引数は shlex.join で安全にクォートを保持
     command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
+    safe, reason = check_command_safety(command)
+    if not safe and not args.danger_force:
+        msg = (f"[SECURITY BLOCKED] 危険なコマンドが検出されました: {reason} "
+               "(実行するには --danger-force を指定してください)")
+        return _run_error(args, msg, 2)
     try:
         with _make_client(args) as client:
             res = client.exec_command(command, timeout=args.timeout)
