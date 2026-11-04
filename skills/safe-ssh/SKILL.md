@@ -1,0 +1,137 @@
+---
+name: safe-ssh
+description: AIアシスタントがリモートサーバーに安全にSSH接続し、コマンド実行・サーバー状態確認・ログ調査などを行うためのスキル。パスワードや秘密鍵パスフレーズをAIのコンテキスト（プロンプト・履歴・引数・環境変数）に一切露出させず、OSの暗号化ストレージで保護して透過実行する。ユーザーから「サーバーで〜を実行して」「SSHでリモートに入って」「サーバーのログ/状態を確認して」「安全にリモートコマンドを実行して」と依頼されたときに必ず使う。
+---
+
+# safe-ssh: AIエージェント向けセキュアSSH実行スキル
+
+`safe-ssh` は、AIコーディングアシスタント（Claude Code、Antigravity、Codex等）がリモートサーバーでコマンドを実行する際、パスワードや秘密鍵パスフレーズをコンテキストに露出させず、安全かつ透過的にSSH接続・実行を行うためのツールです。
+
+## 主な特徴と保護機能
+
+1. **資格情報の完全隔離（Zero-Exposure to AI Context）**:
+   - パスワード・秘密鍵パスフレーズは OS の暗号化ストレージ（Windows Credential Manager / macOS Keychain / Linux SecretService）に保存されます。
+   - AIのCLI引数、環境変数、プロンプト、実行ログには一切出現しません。
+2. **セーフガードポリシー（Destructive Command Prevention）**:
+   - AIの誤認やインジェクションによるサーバー破壊（`rm -rf /`、ディスク初期化、電源切断、Fork bomb等）を事前検知し、リモート接続前に安全にブロックします。
+3. **非対話実行ガード（Non-Interactive by Default）**:
+   - SSHセッションは標準入力を即時閉じる非対話モードで実行されます。`sudo` のパスワード要求などでセッションがハングしたり平文プロンプトが混入するのを防ぎます。
+4. **自動マスキング（Output Sanitization）**:
+   - 出力（stdout / stderr）に含まれるシークレットや秘密鍵ブロックを自動的に `[REDACTED]` に置換します。
+
+---
+
+## 前提条件
+
+- `safe-ssh` CLI が環境にインストールされていること（`safe-ssh --help`）
+- **ホスト鍵の事前登録 (`known_hosts`)**:
+  - 中間者攻撃（MITM）防止のため `RejectPolicy` を採用しています。接続対象ホストは事前にローカルの `~/.ssh/known_hosts` に登録されている必要があります（未登録の場合は `ssh-keyscan -H <host> >> ~/.ssh/known_hosts` 等）。
+- **認証情報の登録は人間ユーザーが行う**:
+  - AI自身がパスワードやパスフレーズをユーザーから聞き取ったり引数で指定したりしてはいけません（CWE-214防止）。
+
+---
+
+## 基本操作手順
+
+### 1. 登録済みホストの確認
+
+実行前に登録されているホスト一覧を確認します。
+
+```bash
+safe-ssh auth list
+```
+
+未登録のホストを操作する必要がある場合は、**AIがパスワードを聞き出すのではなく、ユーザーに以下の登録コマンドを実行してもらうよう案内します**:
+```bash
+safe-ssh auth set <ホスト名> -u <ユーザー名> [-p <ポート番号>]
+```
+
+### 2. 接続テスト
+
+対象ホストにSSH接続および認証が可能か確認します。
+
+```bash
+safe-ssh check <ホスト名>
+```
+
+---
+
+### 3. リモートコマンドの実行（CLI）
+
+AIエージェントがコマンドを実行する際は、パース容易で安全な `--json` オプションと、引数の境界を明示する `--` を使用します。
+
+```bash
+safe-ssh run <ホスト名> --json -- <コマンド...>
+```
+
+#### 実行例:
+
+- システム情報の取得:
+  ```bash
+  safe-ssh run myserver --json -- uname -a
+  ```
+- 稼働状況・負荷確認:
+  ```bash
+  safe-ssh run myserver --json -- uptime
+  ```
+- ディスク使用量確認:
+  ```bash
+  safe-ssh run myserver --json -- df -h
+  ```
+- サービスの状態確認:
+  ```bash
+  safe-ssh run myserver --json -- systemctl status nginx
+  ```
+- パイプやリダイレクトを含むシェル構文を実行する場合:
+  ```bash
+  safe-ssh run myserver --json -- sh -c "docker ps --format 'table {{.Names}}\t{{.Status}}'"
+  ```
+
+#### JSON 出力仕様:
+
+```json
+{
+  "exit_code": 0,
+  "stdout": "Linux myserver 5.15.0-generic ...\n",
+  "stderr": "",
+  "error": null
+}
+```
+
+- `exit_code`: リモートコマンドの終了コード（`0` は正常終了）。
+- `stdout`: コマンドの標準出力（シークレットは自動マスキング済み）。
+- `stderr`: コマンドの標準エラー出力。
+- `error`: エラー発生時のメッセージ（正常時は `null`）。
+
+---
+
+## MCP (Model Context Protocol) 経由での利用
+
+MCPクライアント（Claude Code や Cursor 等）に `safe-ssh` MCPサーバーが設定されている場合、以下のツールが直接利用可能です。
+
+- `run_command(host, command, danger_force?, timeout_seconds?)`: リモートコマンドを実行
+- `check_connection(host)`: 接続疎通・認証チェック
+- `list_hosts()`: 登録済みホスト一覧を取得
+
+MCP設定（例: `.claude/settings.json` または MCP設定ファイル）:
+```json
+{
+  "mcpServers": {
+    "safe-ssh": {
+      "command": "safe-ssh",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+---
+
+## トラブルシューティングとエラーハンドリング
+
+| 状況 / 終了コード | 原因 | 対処方法 |
+|---|---|---|
+| `exit_code: 2`<br>`SAFEGUARD_BLOCKED` | 破壊的コマンド（`rm -rf /`、初期化、電源操作など）を検知 | 安全ポリシーによるブロック。AIは自己判断で `--danger-force` を使わず、ユーザーに意図した操作か確認する。真に安全な代替コマンドを提案する。 |
+| `exit_code: 255` | 接続不可、認証失敗、またはホスト鍵未検証 | 1. `safe-ssh check <host>` で確認<br>2. `~/.ssh/known_hosts` にホスト鍵が登録されているか確認<br>3. ユーザーに `safe-ssh auth set` での再登録を依頼 |
+| `exit_code: 124` | タイムアウト（既定 30 秒） | 長時間実行ジョブの場合は `--timeout <秒数>` を指定する |
+| `sudo` で失敗する | `sudo: a password is required` 等で即時終了 | `safe-ssh` は非対話モード（stdinクローズ）で動作するため、リモート側でパスワードなし `sudo`（NOPASSWD）が許可されている必要があります |
