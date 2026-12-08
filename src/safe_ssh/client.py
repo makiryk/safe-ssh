@@ -23,6 +23,19 @@ _ERROR_LINE_RE = re.compile(
 # ページャー表示（Yamaha: ---つづく---- 等）
 _MORE_RE = re.compile(r"-{2,}\s*(more|つづく|続く)\s*-{2,}\s*$", re.IGNORECASE)
 
+# 昇格の既定値
+DEFAULT_ELEVATE_PROMPT = storage.DEFAULT_ELEVATE_PROMPT
+# 昇格後の管理者プロンプト（Yamaha RTX・Cisco 等は "#"）
+DEFAULT_ELEVATED_PROMPT = r"#\s*$"
+# 昇格に失敗したときの機器の応答
+DEFAULT_ELEVATE_FAIL = (r"パスワードが(間違|違)|incorrect|bad (secrets|password)|access denied"
+                        r"|authentication fail|permission denied|invalid password|login failed")
+
+
+class ElevationError(RuntimeError):
+    """管理者への昇格に失敗した（このときコマンドは実行していない）。"""
+
+
 _KEY_CLASSES = [getattr(paramiko, n) for n in ("RSAKey", "Ed25519Key", "ECDSAKey", "DSSKey")
                 if hasattr(paramiko, n)]
 
@@ -62,6 +75,7 @@ class SafeSSHClient:
         key_path: str | None = None,
         credential_getter: Callable | None = None,
         host_key_policy: paramiko.MissingHostKeyPolicy | None = None,
+        elevate_getter: Callable | None = None,
     ):
         cfg = storage.get_host_config(host) or {}
         self.host = host
@@ -70,7 +84,13 @@ class SafeSSHClient:
         self.key_path = key_path or cfg.get("key_path")
         self.shell_mode = bool(cfg.get("shell_mode", False))
         self.prompt_pattern = cfg.get("prompt_pattern")
+        # 昇格の手順（値は keyring にだけあり、ここには持たない）
+        self.elevate_command = cfg.get("elevate_command")
+        self.elevate_prompt_pattern = cfg.get("elevate_prompt_pattern")
+        self.elevate_fail_pattern = cfg.get("elevate_fail_pattern")
+        self.elevated_prompt_pattern = cfg.get("elevated_prompt_pattern")
         self._getter = credential_getter
+        self._elevate_getter = elevate_getter
         # 既定は未知ホストを拒否（MITM 対策）。
         self._policy = host_key_policy or paramiko.RejectPolicy()
         self._client: paramiko.SSHClient | None = None
@@ -80,6 +100,12 @@ class SafeSSHClient:
         if self._getter is not None:
             return self._getter(self.host, self.user)
         return storage.get_credential(self.host, self.user)
+
+    def _fetch_elevate_secret(self) -> str | None:
+        """昇格用パスワードを取得して返す。呼び出し側はローカル変数でのみ扱うこと。"""
+        if self._elevate_getter is not None:
+            return self._elevate_getter(self.host)
+        return storage.get_elevate_credential(self.host)
 
     def connect(self) -> None:
         if not self.user:
@@ -160,40 +186,120 @@ class SafeSSHClient:
             secrets = None
 
     def exec_shell(self, cmd: str, timeout: int = 30,
-                   prompt_pattern: str | None = None) -> ExecResult:
-        """PTY 付き対話 shell でコマンドを実行する（exec 非対応機器向け）。"""
+                   prompt_pattern: str | None = None, elevate: bool = False) -> ExecResult:
+        """PTY 付き対話 shell でコマンドを実行する（exec 非対応機器向け）。
+
+        cmd に改行があれば 1 行ずつ順に送る。エラー出力を検知したらそこで止め、
+        残りの行は送らない。elevate=True のときは、先に管理者へ昇格してから実行する。
+        """
         if self._client is None:
             raise RuntimeError("未接続です。connect() を先に呼んでください")
         try:
             prompt_re = re.compile(prompt_pattern or DEFAULT_PROMPT_PATTERN)
         except re.error as e:
             raise ValueError(f"prompt_pattern が不正な正規表現です: {e}") from None
+        commands = [ln.strip() for ln in cmd.replace("\r\n", "\n").split("\n") if ln.strip()]
+        if not commands:
+            raise ValueError("実行するコマンドが空です")
+        elevate_res = self._compile_elevate() if elevate else None
+        elevate_secret = self._fetch_elevate_secret() if elevate else None
+        if elevate and not elevate_secret:
+            raise ElevationError(
+                f"{self.host} の昇格用パスワードが登録されていません。"
+                f"ユーザーに `safe-ssh auth set-elevate {self.host}` での登録を依頼してください"
+                "（コマンドは実行していません）")
+        secret = self._fetch_secret()
+        secrets = [s for s in (secret, elevate_secret) if s]
         chan = self._client.invoke_shell(term="vt100", width=120, height=24)
         try:
             deadline = time.monotonic() + timeout
             self._read_until_prompt(chan, prompt_re, deadline, timeout, "初期プロンプト")
-            chan.send(cmd + "\r\n")
-            raw = self._read_until_prompt(chan, prompt_re, deadline, timeout, "コマンド完了")
+            if elevate:
+                self._elevate(chan, prompt_re, elevate_res, elevate_secret, secrets,
+                              deadline, timeout)
+            elevate_secret = None
+            parts: list[str] = []
+            err_lines: list[str] = []
+            for i, c in enumerate(commands):
+                chan.send(c + "\r\n")
+                raw = self._read_until_prompt(chan, prompt_re, deadline, timeout, "コマンド完了")
+                part = mask_secrets(self._clean_shell_output(raw, c, prompt_re), secrets)
+                parts.append(part)
+                err_lines = [ln for ln in part.splitlines() if _ERROR_LINE_RE.match(ln)]
+                if err_lines:
+                    rest = commands[i + 1:]
+                    if rest:
+                        err_lines.append(
+                            f"[safe-ssh] エラーのため以降の {len(rest)} 行は実行していません: "
+                            + mask_secrets(" / ".join(rest), secrets))
+                    break
         finally:
             chan.close()
-        text = self._clean_shell_output(raw, cmd, prompt_re)
-        secret = self._fetch_secret()
-        secrets = [secret] if secret else []
-        try:
-            text = mask_secrets(text, secrets)
-        finally:
             secret = None
+            elevate_secret = None
             secrets = None
-        err_lines = [ln for ln in text.splitlines() if _ERROR_LINE_RE.match(ln)]
+        text = "".join(parts)
         if err_lines:
             return ExecResult(1, text, "\n".join(err_lines) + "\n")
         return ExecResult(0, text, "")
 
+    def _compile_elevate(self):
+        if not self.elevate_command:
+            raise ElevationError(
+                f"{self.host} の昇格用パスワードが登録されていません。"
+                f"ユーザーに `safe-ssh auth set-elevate {self.host}` での登録を依頼してください"
+                "（コマンドは実行していません）")
+        try:
+            return (re.compile(self.elevate_prompt_pattern or DEFAULT_ELEVATE_PROMPT),
+                    re.compile(self.elevate_fail_pattern or DEFAULT_ELEVATE_FAIL, re.IGNORECASE),
+                    re.compile(self.elevated_prompt_pattern or DEFAULT_ELEVATED_PROMPT))
+        except re.error as e:
+            raise ValueError(f"昇格の設定に不正な正規表現があります: {e}") from None
+
+    def _elevate(self, chan, prompt_re, elevate_res, elevate_secret: str,
+                 secrets: list[str], deadline: float, timeout: int) -> None:
+        """昇格コマンドを送り、パスワードのプロンプトに保存済みの値で答える。
+
+        失敗（拒否の応答・パスワードの再要求・管理者プロンプトにならない）は
+        ElevationError。パスワードは再送しない（ロックアウト防止）。
+        """
+        pw_re, fail_re, ok_re = elevate_res
+        chan.send(self.elevate_command + "\r\n")
+        out, idx = self._read_until(chan, [pw_re, prompt_re], deadline, timeout,
+                                    "昇格のパスワード要求")
+        after, reprompted = out, False
+        if idx == 0:
+            chan.send(elevate_secret + "\r")
+            after, idx = self._read_until(chan, [pw_re, prompt_re], deadline, timeout,
+                                          "昇格の結果")
+            reprompted = idx == 0
+        last_line = after.rsplit("\n", 1)[-1]
+        if reprompted or fail_re.search(after) or not ok_re.search(last_line):
+            lines = [ln.strip() for ln in after.split("\n") if ln.strip()]
+            detail = mask_secrets(" / ".join(lines[-3:]), secrets)
+            raise ElevationError(
+                f"管理者への昇格に失敗しました（コマンドは実行していません）: {detail}")
+
     @staticmethod
     def _read_until_prompt(chan, prompt_re, deadline: float, timeout: int, what: str,
                            settle: float = 0.15) -> str:
+        return SafeSSHClient._read_until(chan, [prompt_re], deadline, timeout, what, settle)[0]
+
+    @staticmethod
+    def _read_until(chan, patterns, deadline: float, timeout: int, what: str,
+                    settle: float = 0.15) -> tuple[str, int]:
+        """最終行がいずれかのパターンに合うまで読む。(整形済みの出力, 合ったパターンの番号)。"""
         buf = ""
         last_data = time.monotonic()
+
+        def match(line: str) -> int:
+            if not line.strip():
+                return -1
+            for i, p in enumerate(patterns):
+                if p.search(line):
+                    return i
+            return -1
+
         while True:
             got = False
             while chan.recv_ready():
@@ -203,18 +309,18 @@ class SafeSSHClient:
                 last_data = time.monotonic()
             clean = _ANSI_RE.sub("", buf).replace("\r\n", "\n").replace("\r", "\n")
             last_line = clean.rsplit("\n", 1)[-1]
+            idx = match(last_line)
             if _MORE_RE.search(last_line):
                 chan.send(" ")
                 buf = _MORE_RE.sub("", clean)
                 last_data = time.monotonic()
-            elif (last_line.strip() and prompt_re.search(last_line)
-                  and time.monotonic() - last_data >= settle):
-                return clean
+            elif idx >= 0 and time.monotonic() - last_data >= settle:
+                return clean, idx
             if chan.closed or chan.exit_status_ready():
                 if chan.recv_ready():
                     continue
-                if last_line.strip() and prompt_re.search(last_line):
-                    return clean
+                if idx >= 0:
+                    return clean, idx
                 raise RuntimeError(f"チャネルが閉じられました（{what}の待機中）")
             if time.monotonic() > deadline:
                 raise TimeoutError(f"{what}が {timeout} 秒以内に得られませんでした")

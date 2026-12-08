@@ -61,6 +61,12 @@ def save_host_config(host: str, user: str, port: int = 22, key_path: str | None 
         entry["shell_mode"] = True
     if prompt_pattern:
         entry["prompt_pattern"] = prompt_pattern
+    # 再登録（auth set）で昇格の設定が消えないよう引き継ぐ
+    old = data["hosts"].get(host) or {}
+    for k in ("elevate_command", "elevate_prompt_pattern",
+              "elevate_fail_pattern", "elevated_prompt_pattern"):
+        if k in old:
+            entry[k] = old[k]
     data["hosts"][host] = entry
     _save(data)
 
@@ -102,3 +108,64 @@ def delete_credential(host: str, username: str) -> bool:
     except PasswordDeleteError:
         return False
     return True
+
+
+# --- 管理者への昇格（ネットワーク機器の administrator / enable 等）---
+
+DEFAULT_ELEVATE_COMMAND = "administrator"
+DEFAULT_ELEVATE_PROMPT = r"[Pp]assword:\s*$"
+_ELEVATE_FIELDS = ("elevate_command", "elevate_prompt_pattern",
+                   "elevate_fail_pattern", "elevated_prompt_pattern")
+
+
+def _elevate_key(host: str) -> str:
+    # ログイン用（user@host）と衝突しない別キー。機器の管理者パスワードはホストに 1 つ。
+    return f"elevate:{host}"
+
+
+def set_elevate(host: str, secret: str, command: str = DEFAULT_ELEVATE_COMMAND,
+                prompt_pattern: str | None = None, fail_pattern: str | None = None,
+                elevated_prompt_pattern: str | None = None) -> None:
+    """昇格用パスワードを keyring に、昇格の手順（値を含まない）を設定 JSON に保存する。"""
+    data = _load()
+    entry = data["hosts"].get(host)
+    if entry is None:
+        raise KeyError(host)
+    for k in _ELEVATE_FIELDS:
+        entry.pop(k, None)
+    entry["elevate_command"] = command or DEFAULT_ELEVATE_COMMAND
+    if prompt_pattern:
+        entry["elevate_prompt_pattern"] = prompt_pattern
+    if fail_pattern:
+        entry["elevate_fail_pattern"] = fail_pattern
+    if elevated_prompt_pattern:
+        entry["elevated_prompt_pattern"] = elevated_prompt_pattern
+    keyring.set_password(SERVICE_NAME, _elevate_key(host), secret)
+    _save(data)
+
+
+def get_elevate_credential(host: str) -> str | None:
+    return keyring.get_password(SERVICE_NAME, _elevate_key(host))
+
+
+def delete_elevate(host: str) -> bool:
+    """昇格用パスワードと昇格の設定を消す。どちらかを消せたら True。"""
+    removed = False
+    try:
+        keyring.delete_password(SERVICE_NAME, _elevate_key(host))
+        removed = True
+    except PasswordDeleteError:
+        pass
+    data = _load()
+    entry = data["hosts"].get(host)
+    if entry and any(k in entry for k in _ELEVATE_FIELDS):
+        for k in _ELEVATE_FIELDS:
+            entry.pop(k, None)
+        _save(data)
+        removed = True
+    return removed
+
+
+def has_elevate(cfg: dict | None) -> bool:
+    """ホスト設定に昇格が登録されているか（値は読まない）。"""
+    return bool(cfg and cfg.get("elevate_command"))

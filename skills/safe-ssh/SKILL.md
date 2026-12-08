@@ -109,9 +109,9 @@ safe-ssh run <ホスト名> --json -- <コマンド...>
 
 MCPクライアント（Claude Code や Cursor 等）に `safe-ssh` MCPサーバーが設定されている場合、以下のツールが直接利用可能です。
 
-- `run_command(host, command, danger_force?, timeout_seconds?)`: リモートコマンドを実行
+- `run_command(host, command, timeout?, shell_mode?, elevate?, danger_force?)`: リモートコマンドを実行
 - `check_connection(host)`: 接続疎通・認証チェック
-- `list_hosts()`: 登録済みホスト一覧を取得
+- `list_hosts()`: 登録済みホスト一覧を取得（`elevate_registered` は昇格用パスワードの登録の有無）
 
 MCP設定（例: `.claude/settings.json` または MCP設定ファイル）:
 ```json
@@ -127,11 +127,34 @@ MCP設定（例: `.claude/settings.json` または MCP設定ファイル）:
 
 ---
 
+## ネットワーク機器で管理者に昇格して設定を変える
+
+Yamaha RTX などは、設定を変えるときに `administrator` で管理者に昇格し、パスワードを求められます。ユーザーが昇格用パスワードを登録していれば、AI は値を見ずに昇格してから実行できます。
+
+1. `safe-ssh auth list` で `elevate=<コマンド>` が出るか（MCP なら `list_hosts` の `elevate_registered`）を見る。
+2. 未登録なら、**AI はパスワードを聞かず**、ユーザーに次を実行してもらう:
+   ```bash
+   safe-ssh auth set-elevate <ホスト名> --command administrator --prompt-pattern 'Password:'
+   ```
+3. 昇格して実行する。複数のコマンドは改行で区切ると 1 行ずつ順に送られ、機器がエラーを返したらそこで止まる:
+   ```bash
+   safe-ssh run <ホスト名> --elevate --json -- "<設定コマンド>
+   save"
+   ```
+   MCP では `run_command` に `elevate: true` を渡す。
+4. 昇格に失敗したとき（パスワード誤り・昇格後のプロンプトが `#` にならない）と未登録のときは、コマンドを実行せずに `exit_code: 255` と `error` を返す。AI は再試行を繰り返さず、ユーザーに登録のやり直し（`auth set-elevate`）を依頼する。
+
+- 設定を変えるコマンドは、実行前に内容をユーザーに確かめる。設定の保存（Yamaha の `save`）は自動では行わないので、必要なら最後の行に入れる。
+- 参照だけなら `--elevate` を付けない（管理者に昇格しない）。
+
+---
+
 ## トラブルシューティングとエラーハンドリング
 
 | 状況 / 終了コード | 原因 | 対処方法 |
 |---|---|---|
 | `exit_code: 2`<br>`SAFEGUARD_BLOCKED` | 破壊的コマンド（`rm -rf /`、初期化、電源操作など）を検知 | 安全ポリシーによるブロック。AIは自己判断で `--danger-force` を使わず、ユーザーに意図した操作か確認する。真に安全な代替コマンドを提案する。 |
 | `exit_code: 255` | 接続不可、認証失敗、またはホスト鍵未検証 | 1. `safe-ssh check <host>` で確認<br>2. `~/.ssh/known_hosts` にホスト鍵が登録されているか確認<br>3. ユーザーに `safe-ssh auth set` での再登録を依頼 |
+| `exit_code: 255`<br>`管理者への昇格に失敗しました` / `昇格用パスワードが登録されていません` | `--elevate` の昇格に失敗、または未登録（コマンドは実行されていない） | ユーザーに `safe-ssh auth set-elevate <host>` での登録・登録し直しを依頼する。AI はパスワードを聞かない |
 | `exit_code: 124` | タイムアウト（既定 30 秒） | 長時間実行ジョブの場合は `--timeout <秒数>` を指定する |
 | `sudo` で失敗する | `sudo: a password is required` 等で即時終了 | `safe-ssh` は非対話モード（stdinクローズ）で動作するため、リモート側でパスワードなし `sudo`（NOPASSWD）が許可されている必要があります |

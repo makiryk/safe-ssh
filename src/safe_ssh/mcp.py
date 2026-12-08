@@ -28,6 +28,11 @@ TOOLS = [
                 "timeout": {"type": "integer", "default": 30, "description": "タイムアウト秒"},
                 "shell_mode": {"type": "boolean", "default": False,
                                "description": "対話 shell (PTY) モードで実行する（exec 非対応のネットワーク機器向け）"},
+                "elevate": {"type": "boolean", "default": False,
+                            "description": "登録済みの昇格用パスワードで管理者に昇格してから実行する"
+                                           "（ネットワーク機器の設定変更用。shell モードで動く）。"
+                                           "昇格に失敗したらコマンドは実行しない。"
+                                           "command に改行があれば 1 行ずつ順に実行する"},
                 "danger_force": {"type": "boolean", "default": False,
                                  "description": "危険コマンドの安全チェックをバイパスする"},
             },
@@ -45,7 +50,8 @@ TOOLS = [
     },
     {
         "name": "list_hosts",
-        "description": "登録済みのホスト一覧を取得する（パスワードは含まれない）。",
+        "description": "登録済みのホスト一覧を取得する（パスワードは含まれない）。"
+                       "elevate_registered は昇格用パスワードの登録の有無。",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -73,7 +79,10 @@ def _tool_run_command(args: dict) -> dict:
                        "(実行するには danger_force=true を指定してください)", True)
     try:
         with _make_client(host) as client:
-            if args.get("shell_mode") is True or client.shell_mode:
+            if args.get("elevate") is True:
+                res = client.exec_shell(command, timeout=timeout,
+                                        prompt_pattern=client.prompt_pattern, elevate=True)
+            elif args.get("shell_mode") is True or client.shell_mode:
                 res = client.exec_shell(command, timeout=timeout,
                                         prompt_pattern=client.prompt_pattern)
             else:
@@ -97,8 +106,12 @@ def _tool_check_connection(args: dict) -> dict:
 
 
 def _tool_list_hosts(args: dict) -> dict:
-    hosts = [{k: v for k, v in h.items() if k not in ("password", "secret")}
-             for h in storage.list_hosts()]
+    hosts = []
+    for h in storage.list_hosts():
+        entry = {k: v for k, v in h.items() if k not in ("password", "secret")}
+        # 昇格は登録の有無と昇格コマンドだけを出す（値は keyring にだけある）
+        entry["elevate_registered"] = storage.has_elevate(h)
+        hosts.append(entry)
     return _result(json.dumps(hosts, ensure_ascii=False, indent=2))
 
 

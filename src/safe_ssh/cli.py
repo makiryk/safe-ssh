@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import re
 import shlex
 import sys
 
@@ -35,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--json", action="store_true", dest="as_json")
     run.add_argument("--shell", action="store_true",
                      help="対話 shell (PTY) モードで実行（exec 非対応機器向け）")
+    run.add_argument("--elevate", action="store_true",
+                     help="登録済みの昇格用パスワードで管理者に昇格してから実行（shell モード）")
     run.add_argument("--danger-force", action="store_true",
                      help="危険コマンドの安全チェックをバイパスして強制実行")
 
@@ -47,9 +50,23 @@ def build_parser() -> argparse.ArgumentParser:
     aset.add_argument("--prompt-pattern", dest="prompt_pattern",
                       help="プロンプト検出用の正規表現")
     # セキュリティ方針: コマンドライン引数でのパスワード受け入れはプロセス一覧やログ漏洩（CWE-214）を防ぐため排除
+    aelev = asub.add_parser("set-elevate",
+                            help="ネットワーク機器で管理者に昇格するときのパスワードを登録")
+    aelev.add_argument("host")
+    aelev.add_argument("--command", dest="elevate_command",
+                       default=storage.DEFAULT_ELEVATE_COMMAND,
+                       help="昇格コマンド（既定: administrator）")
+    aelev.add_argument("--prompt-pattern", dest="prompt_pattern",
+                       help="パスワードのプロンプトの正規表現（既定: [Pp]assword:\\s*$）")
+    aelev.add_argument("--fail-pattern", dest="fail_pattern",
+                       help="昇格の失敗を表す応答の正規表現（大文字小文字は区別しない）")
+    aelev.add_argument("--elevated-prompt-pattern", dest="elevated_prompt_pattern",
+                       help="昇格後のプロンプトの正規表現（既定: #\\s*$）")
     adel = asub.add_parser("delete")
     adel.add_argument("host")
     adel.add_argument("-u", "--user")
+    adel.add_argument("--elevate", action="store_true", dest="elevate_only",
+                      help="昇格用パスワードだけを消す")
     asub.add_parser("list")
 
     check = sub.add_parser("check", help="接続テスト")
@@ -73,7 +90,11 @@ def _cmd_run(args) -> int:
         return _run_error(args, msg, 2)
     try:
         with _make_client(args) as client:
-            if args.shell or client.shell_mode:
+            if args.elevate:
+                # 昇格は対話 shell (PTY) でしか行えない
+                res = client.exec_shell(command, timeout=args.timeout,
+                                        prompt_pattern=client.prompt_pattern, elevate=True)
+            elif args.shell or client.shell_mode:
                 res = client.exec_shell(command, timeout=args.timeout,
                                         prompt_pattern=client.prompt_pattern)
             else:
@@ -119,6 +140,32 @@ def _cmd_auth(args) -> int:
         storage.set_credential(args.host, user, secret)
         print(f"保存しました: {user}@{args.host}")
         return 0
+    if args.auth_command == "set-elevate":
+        if storage.get_host_config(args.host) is None:
+            print(f"{args.host} は未登録です。先に `safe-ssh auth set {args.host} -u <ユーザー> --shell` "
+                  "で登録してください", file=sys.stderr)
+            return 2
+        for pat in (args.prompt_pattern, args.fail_pattern, args.elevated_prompt_pattern):
+            if pat:
+                try:
+                    re.compile(pat)
+                except re.error as e:
+                    print(f"不正な正規表現です: {pat} ({e})", file=sys.stderr)
+                    return 2
+        secret = getpass.getpass("Enter elevate (administrator) password: ")
+        if not secret:
+            print("パスワードが空です", file=sys.stderr)
+            return 2
+        storage.set_elevate(args.host, secret, args.elevate_command,
+                            prompt_pattern=args.prompt_pattern, fail_pattern=args.fail_pattern,
+                            elevated_prompt_pattern=args.elevated_prompt_pattern)
+        secret = None
+        print(f"昇格用パスワードを保存しました: {args.host}（コマンド: {args.elevate_command}）")
+        return 0
+    if args.auth_command == "delete" and args.elevate_only:
+        ok = storage.delete_elevate(args.host)
+        print("昇格用パスワードを削除しました" if ok else "昇格用パスワードが見つかりません")
+        return 0 if ok else 1
     if args.auth_command == "delete":
         user = args.user
         if not user:
@@ -127,15 +174,17 @@ def _cmd_auth(args) -> int:
             print("ユーザー名 (-u) が必要です", file=sys.stderr)
             return 2
         ok_cred = storage.delete_credential(args.host, user)
+        ok_elev = storage.delete_elevate(args.host)
         ok_cfg = storage.delete_host_config(args.host)
-        ok = ok_cred or ok_cfg
+        ok = ok_cred or ok_elev or ok_cfg
         print("削除しました" if ok else "資格情報が見つかりません")
         return 0 if ok else 1
     # list
     for h in storage.list_hosts():
         print(f"{h.get('user')}@{h.get('host')}:{h.get('port', 22)}"
               + (f" key={h['key_path']}" if h.get("key_path") else "")
-              + (" shell" if h.get("shell_mode") else ""))
+              + (" shell" if h.get("shell_mode") else "")
+              + (f" elevate={h['elevate_command']}" if storage.has_elevate(h) else ""))
     return 0
 
 
