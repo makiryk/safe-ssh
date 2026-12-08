@@ -78,6 +78,10 @@ class RouterChannel:
         self._out(line + "\r\n")  # エコー
         if line == "administrator":
             if self.need_password:
+                if data.endswith("\r\n"):
+                    # 実機と同じく、残った "\n" を空のパスワードとして読む
+                    self._out(f"Password: \r\n{self.wrong_msg}\r\n" + self.prompt)
+                    return
                 self.awaiting_pw = True
                 self._out("Password: ")
             else:
@@ -127,7 +131,7 @@ def test_elevate_success_runs_commands_in_order():
     c = make_client(chan)
     r = c.exec_shell("show config\nsave", timeout=5, elevate=True)
     assert r == ExecResult(0, "ok\nセーブ中...終了\n", "")
-    assert chan.sent == ["administrator\r\n", ADMIN_PW + "\r", "show config\r\n", "save\r\n"]
+    assert chan.sent == ["administrator\r", ADMIN_PW + "\r", "show config\r\n", "save\r\n"]
     assert chan.closed
 
 
@@ -144,7 +148,7 @@ def test_elevate_custom_command():
 
     def send(data):
         # "enable" を administrator と同じに扱う
-        orig("administrator\r\n" if data.strip() == "enable" else data)
+        orig("administrator\r" if data.strip() == "enable" else data)
     chan.send = send
     r = make_client(chan, elevate_command="enable").exec_shell("show run", timeout=5,
                                                                elevate=True)

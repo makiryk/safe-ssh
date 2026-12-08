@@ -264,7 +264,9 @@ class SafeSSHClient:
         ElevationError。パスワードは再送しない（ロックアウト防止）。
         """
         pw_re, fail_re, ok_re = elevate_res
-        chan.send(self.elevate_command + "\r\n")
+        # "\r" だけで送る。"\r\n" だと Yamaha RTX は残った "\n" を空のパスワードとして
+        # 読み、昇格に失敗する（2026-12-08 実機で確認）
+        chan.send(self.elevate_command + "\r")
         out, idx = self._read_until(chan, [pw_re, prompt_re], deadline, timeout,
                                     "昇格のパスワード要求")
         after, reprompted = out, False
