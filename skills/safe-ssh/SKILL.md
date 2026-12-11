@@ -113,7 +113,7 @@ MCPクライアント（Claude Code や Cursor 等）に `safe-ssh` MCPサーバ
 - `check_connection(host)`: 接続疎通・認証チェック
 - `list_hosts()`: 登録済みホスト一覧を取得（`elevate_registered` は昇格用パスワードの登録の有無）
 
-MCP設定（例: `.claude/settings.json` または MCP設定ファイル）:
+MCP設定（Claude Code は `claude mcp add safe-ssh -s user -- safe-ssh mcp` で登録する。ほかのクライアントは、それぞれの MCP 設定ファイルに次のように書く）:
 ```json
 {
   "mcpServers": {
