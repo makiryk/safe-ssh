@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-license = { text = "All rights reserved" }
+license = { file = "LICENSE" }
 name = "safe-ssh"
 version = "0.1.0"
 description = "AIコーディングアシスタント向けに、資格情報を隔離して安全にSSH実行するCLIツール"

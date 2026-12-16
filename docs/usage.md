@@ -29,6 +29,13 @@ safe-ssh auth set-elevate <host> [--command administrator] [--prompt-pattern 'Pa
 - `--fail-pattern`: 昇格の失敗を表す応答の正規表現。大文字小文字は区別しない（既定は「パスワードが間違っています」「incorrect」「bad secrets」「access denied」など）
 - `--elevated-prompt-pattern`: 昇格後のプロンプトの正規表現（既定: `#\s*$`）。昇格後のプロンプトがこれに合わなければ失敗とみなす
 
+#### `safe-ssh auth allow-danger <host>`
+危険コマンドの検査を `--danger-force` / `danger_force` で外すことを、ホストごとに許可します（既定は不可）。人が端末で実行し、確認のためホスト名を入力します。非対話のシェルからは許可できません。`--off` で取り消します。
+
+```bash
+safe-ssh auth allow-danger <host> [--off]
+```
+
 #### `safe-ssh auth delete <host>`
 指定ホストの資格情報（昇格用パスワードを含む）および設定を削除します。`--elevate` を付けると昇格用パスワードと昇格の設定だけを消します。
 
@@ -37,7 +44,7 @@ safe-ssh auth delete <host> [-u USER] [--elevate]
 ```
 
 #### `safe-ssh auth list`
-登録済みのホスト一覧（ユーザー名、ポート番号、秘密鍵パス、shell モード、昇格の登録の有無 `elevate=<コマンド>`）を表示します。シークレット本体は一切出力されません。
+登録済みのホスト一覧（ユーザー名、ポート番号、秘密鍵パス、shell モード、昇格の登録の有無 `elevate=<コマンド>`、検査の解除の許可 `danger-allowed`）を表示します。シークレット本体は一切出力されません。
 
 ```bash
 safe-ssh auth list
@@ -66,17 +73,20 @@ safe-ssh run <host> [-u USER] [-p PORT] [-k KEY_PATH] [-t TIMEOUT] [--json] [--s
 - `--shell`: 対話 shell (PTY) モードで実行（exec 非対応のネットワーク機器向け。`auth set --shell` で登録したホストは常にこのモード）
 - `--elevate`: 登録済みの昇格用パスワードで管理者に昇格してから実行（shell モードで動く）。手順は「管理者への昇格」を参照
 - `--json`: 出力をJSON形式（終了コード、stdout、stderr、error）で返却
-- `--danger-force`: 破壊的コマンド検出ポリシーをバイパスして強制実行
+- `--danger-force`: 危険コマンドの検査を外す。`auth allow-danger` で許可したホストでだけ効く
 - `--`: リモートコマンドの開始を指定するデリミタ（必須）
 
 #### セーフガードポリシー（危険コマンド検知）
 AIの誤認やインジェクションによる事故を防ぐため、以下のコマンドパターンは事前ブロックされ、リモート接続を行わずに終了ステータス `2` で即時停止します:
-- `rm` によるルートやワイルドカード全削除（`rm -rf /`, `rm -rf /*`, `rm -r ~` 等、`--no-preserve-root`）
+- `rm` による重要ディレクトリの再帰削除（`/`、`~`、`..`、`/etc`・`/home`・`/usr`・`/var/lib` などのシステムディレクトリ、`--no-preserve-root`）と、絞り込みのない `find` による同様の削除
 - ディスク破壊・パーティション操作（`mkfs.*`, `fdisk`, `parted`, `dd of=/dev/...`, rawデバイスへの `>` 書き込み）
-- システム停止・電源切断（`shutdown`, `reboot`, `poweroff`, `halt`, `init 0`）
+- システム停止・電源切断（`shutdown`, `reboot`, `poweroff`, `halt`, `init 0` / `init 6`, `systemctl reboot` など）
+- 上のコマンドを `sudo`・`timeout`・`xargs`・`bash -c`・`eval`・`$(...)`・サブシェルなどで包んだもの
 - Fork bomb（`:\(\)\{ :\|:& \};:` 等）
 
-※管理者自身が意図的に実行する場合は `--danger-force` を付与することで実行可能です。
+※意図して実行する場合は、人が `safe-ssh auth allow-danger <host>` でそのホストを許可したうえで `--danger-force` を付けます。許可のないホストでは、付けても実行されません。
+
+※この検査は代表的な形を見つけるもので、シェルの完全な解析ではありません。スクリプト経由の削除や、エンコードして隠したコマンドは検出できません。
 
 #### 終了ステータスコード
 | コード | 意味 |
@@ -116,7 +126,7 @@ safe-ssh mcp
      - `timeout` (integer, 任意, 既定: 30): タイムアウト秒
      - `shell_mode` (boolean, 任意, 既定: false): 対話 shell (PTY) モードで実行
      - `elevate` (boolean, 任意, 既定: false): 管理者に昇格してから実行（上の「管理者への昇格」）
-     - `danger_force` (boolean, 任意, 既定: false): 危険コマンドの強制実行
+     - `danger_force` (boolean, 任意, 既定: false): 危険コマンドの検査を外す（許可したホストでだけ効く）
 2. **`check_connection`**:
    - 指定ホストへのSSH認証・接続可否をテストします。
    - 引数:
@@ -167,4 +177,4 @@ MCP 設定ファイル（例: `claude_desktop_config.json` またはプロジェ
   }
 }
 ```
-登録後、AIアシスタントは `run_command` などのツールをネイティブに認識し、パスワードをプロンプトで要求することなく透過的かつ安全にリモート作業を実行できます。
+登録後、AIアシスタントは `run_command` などのツールをネイティブに認識し、パスワードを尋ねずにリモート作業を実行できます。
