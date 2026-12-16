@@ -109,3 +109,17 @@ def test_cli_mcp_subcommand(monkeypatch):
     with pytest.raises(SystemExit) as e:
         cli.main(["mcp"])
     assert e.value.code == 0 and called
+
+
+def test_danger_force_needs_permission(mock_ssh_server):
+    info = mock_ssh_server
+    setup_auth(info)
+    args = {"host": info.host, "command": "reboot", "danger_force": True}
+    r = call("run_command", args)
+    assert r["isError"] and "許可されていません" in r["content"][0]["text"]
+    storage.set_danger_allowed(info.host, True)
+    r = call("run_command", args)
+    assert "SECURITY BLOCKED" not in r["content"][0]["text"]
+    # 許可したホストでも、指定しなければ止まる
+    r = call("run_command", {"host": info.host, "command": "reboot"})
+    assert r["isError"] and "danger" not in r["content"][0]["text"].lower()

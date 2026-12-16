@@ -11,7 +11,7 @@ import sys
 
 from . import storage
 from .client import SafeSSHClient
-from .policy import check_command_safety
+from .policy import blocked_message
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "safe-ssh", "version": "0.1.0"}
@@ -34,7 +34,8 @@ TOOLS = [
                                            "昇格に失敗したらコマンドは実行しない。"
                                            "command に改行があれば 1 行ずつ順に実行する"},
                 "danger_force": {"type": "boolean", "default": False,
-                                 "description": "危険コマンドの安全チェックをバイパスする"},
+                                 "description": "危険コマンドの検査を外す。ユーザーが許可したホストでだけ効く。"
+                                                "ユーザーが明示的に頼んだときだけ使う"},
             },
             "required": ["host", "command"],
         },
@@ -73,10 +74,10 @@ def _tool_run_command(args: dict) -> dict:
     timeout = args.get("timeout", 30)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         return _result("timeout は正の整数で指定してください", True)
-    safe, reason = check_command_safety(command)
-    if not safe and args.get("danger_force") is not True:
-        return _result(f"[SECURITY BLOCKED] 危険なコマンドが検出されました: {reason} "
-                       "(実行するには danger_force=true を指定してください)", True)
+    blocked = blocked_message(command, args.get("danger_force") is True,
+                              storage.is_danger_allowed(host))
+    if blocked:
+        return _result(blocked, True)
     try:
         with _make_client(host) as client:
             if args.get("elevate") is True:

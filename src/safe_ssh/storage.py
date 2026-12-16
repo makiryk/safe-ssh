@@ -64,7 +64,7 @@ def save_host_config(host: str, user: str, port: int = 22, key_path: str | None 
     # 再登録（auth set）で昇格の設定が消えないよう引き継ぐ
     old = data["hosts"].get(host) or {}
     for k in ("elevate_command", "elevate_prompt_pattern",
-              "elevate_fail_pattern", "elevated_prompt_pattern"):
+              "elevate_fail_pattern", "elevated_prompt_pattern", "allow_danger_force"):
         if k in old:
             entry[k] = old[k]
     data["hosts"][host] = entry
@@ -83,6 +83,23 @@ def delete_host_config(host: str) -> bool:
         _save(data)
         return True
     return False
+
+
+def set_danger_allowed(host: str, allowed: bool) -> None:
+    """危険コマンドの検査を外せるホストかどうかを保存する（既定は不可）。"""
+    data = _load()
+    entry = data["hosts"].get(host)
+    if entry is None:
+        raise KeyError(host)
+    if allowed:
+        entry["allow_danger_force"] = True
+    else:
+        entry.pop("allow_danger_force", None)
+    _save(data)
+
+
+def is_danger_allowed(host: str) -> bool:
+    return (get_host_config(host) or {}).get("allow_danger_force") is True
 
 
 def list_hosts() -> list[dict]:

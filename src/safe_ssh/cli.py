@@ -11,7 +11,7 @@ import sys
 
 from . import storage
 from .client import SafeSSHClient
-from .policy import check_command_safety
+from .policy import blocked_message
 
 
 def _make_client(args) -> SafeSSHClient:
@@ -39,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--elevate", action="store_true",
                      help="登録済みの昇格用パスワードで管理者に昇格してから実行（shell モード）")
     run.add_argument("--danger-force", action="store_true",
-                     help="危険コマンドの安全チェックをバイパスして強制実行")
+                     help="危険コマンドの検査を外す（auth allow-danger で許可したホストだけ）")
 
     auth = sub.add_parser("auth", help="資格情報の管理")
     asub = auth.add_subparsers(dest="auth_command", required=True)
@@ -62,6 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="昇格の失敗を表す応答の正規表現（大文字小文字は区別しない）")
     aelev.add_argument("--elevated-prompt-pattern", dest="elevated_prompt_pattern",
                        help="昇格後のプロンプトの正規表現（既定: #\\s*$）")
+    adan = asub.add_parser("allow-danger",
+                           help="危険コマンドの検査を外すことをホストごとに許可する（人が実行する）")
+    adan.add_argument("host")
+    adan.add_argument("--off", action="store_true", help="許可を取り消す")
     adel = asub.add_parser("delete")
     adel.add_argument("host")
     adel.add_argument("-u", "--user")
@@ -83,11 +87,9 @@ def _cmd_run(args) -> int:
         return _run_error(args, parser_error, 2)
     # 複数引数は shlex.join で安全にクォートを保持
     command = cmd[0] if len(cmd) == 1 else shlex.join(cmd)
-    safe, reason = check_command_safety(command)
-    if not safe and not args.danger_force:
-        msg = (f"[SECURITY BLOCKED] 危険なコマンドが検出されました: {reason} "
-               "(実行するには --danger-force を指定してください)")
-        return _run_error(args, msg, 2)
+    blocked = blocked_message(command, args.danger_force, storage.is_danger_allowed(args.host))
+    if blocked:
+        return _run_error(args, blocked, 2)
     try:
         with _make_client(args) as client:
             if args.elevate:
@@ -162,6 +164,8 @@ def _cmd_auth(args) -> int:
         secret = None
         print(f"昇格用パスワードを保存しました: {args.host}（コマンド: {args.elevate_command}）")
         return 0
+    if args.auth_command == "allow-danger":
+        return _cmd_allow_danger(args)
     if args.auth_command == "delete" and args.elevate_only:
         ok = storage.delete_elevate(args.host)
         print("昇格用パスワードを削除しました" if ok else "昇格用パスワードが見つかりません")
@@ -184,7 +188,29 @@ def _cmd_auth(args) -> int:
         print(f"{h.get('user')}@{h.get('host')}:{h.get('port', 22)}"
               + (f" key={h['key_path']}" if h.get("key_path") else "")
               + (" shell" if h.get("shell_mode") else "")
-              + (f" elevate={h['elevate_command']}" if storage.has_elevate(h) else ""))
+              + (f" elevate={h['elevate_command']}" if storage.has_elevate(h) else "")
+              + (" danger-allowed" if h.get("allow_danger_force") is True else ""))
+    return 0
+
+
+def _cmd_allow_danger(args) -> int:
+    if storage.get_host_config(args.host) is None:
+        print(f"{args.host} は未登録です", file=sys.stderr)
+        return 2
+    if args.off:
+        storage.set_danger_allowed(args.host, False)
+        print(f"許可を取り消しました: {args.host}")
+        return 0
+    # AI の非対話シェルから許可できないよう、端末での入力を求める
+    if not sys.stdin.isatty():
+        print("この操作は、人が自分のターミナルで実行してください", file=sys.stderr)
+        return 2
+    print(f"{args.host} で --danger-force / danger_force による検査の解除を許可します。")
+    if input("続けるにはホスト名を入力してください: ").strip() != args.host:
+        print("一致しないため中止しました", file=sys.stderr)
+        return 2
+    storage.set_danger_allowed(args.host, True)
+    print(f"許可しました: {args.host}（取り消しは --off）")
     return 0
 
 
